@@ -62,6 +62,12 @@ run-name: Heartbeat (${{ github.ref_name }})
 # time of the last successful Build job with the commit time of main's tip and
 # rebuilds whenever main is newer, retrying daily until a build succeeds.
 #
+# Those daily retries can fail for weeks while GitHub is short of Macs, and
+# GitHub emails whoever triggered a failed run. So while the installed app is
+# more than 30 days from expiring, the build is dispatched as
+# github-actions[bot], which has no inbox; after that it is dispatched with
+# GH_PAT, so failures are emailed to the owner again.
+#
 # This file is fork-local: it is not present upstream, so future syncs from
 # LoopKit/LoopWorkspace merge in cleanly around it with no conflicts and no
 # maintenance required. It never touches upstream, and it never commits to
@@ -262,6 +268,7 @@ jobs:
         run: |
           should_build=false
           reason=""
+          email_failures=true
 
           if [ "${{ inputs.force_build }}" = "true" ]; then
             should_build=true
@@ -271,7 +278,9 @@ jobs:
             last_build_epoch=0
             found=false
 
-            # Combine recent completed runs from both the manual and the
+            # Only successful runs are listed, so a long streak of failed
+            # daily retries can't push the last real build off the page.
+            # Combine recent successful runs from both the manual and the
             # auto-scheduled build workflows, newest first -- whichever one
             # actually produced a build counts. This is what makes this
             # heartbeat's retirement outcome-based rather than
@@ -281,8 +290,8 @@ jobs:
             # needed.
             runs_json=$(
               {
-                gh api "repos/${{ github.repository }}/actions/workflows/build_loop.yml/runs?per_page=10&status=completed" --jq '.workflow_runs[] | [.id, .created_at] | @tsv'
-                gh api "repos/${{ github.repository }}/actions/workflows/build_loop_auto.yml/runs?per_page=10&status=completed" --jq '.workflow_runs[] | [.id, .created_at] | @tsv' 2>/dev/null
+                gh api "repos/${{ github.repository }}/actions/workflows/build_loop.yml/runs?per_page=10&status=success" --jq '.workflow_runs[] | [.id, .created_at] | @tsv'
+                gh api "repos/${{ github.repository }}/actions/workflows/build_loop_auto.yml/runs?per_page=10&status=success" --jq '.workflow_runs[] | [.id, .created_at] | @tsv' 2>/dev/null
               } | sort -k2 -r
             )
 
@@ -315,19 +324,30 @@ jobs:
             else
               reason="last build ${last_build_days} days ago already includes main's latest commit"
             fi
+
+            # TestFlight builds expire after 90 days: stay quiet until 30 are left.
+            if [ "$found" = "true" ] && [ "$last_build_days" -lt 60 ]; then
+              email_failures=false
+            fi
           fi
 
           echo "should_build=$should_build ($reason)"
           echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "email_failures=$email_failures" >> "$GITHUB_OUTPUT"
           {
             echo "**Build decision:** should_build=$should_build"
             echo ""
             echo "$reason"
             echo ""
+            echo "**Email if the build fails:** $email_failures"
+            echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dispatch a Loop build
         if: steps.decide.outputs.should_build == 'true' && steps.reenable.outputs.build_loop_active == 'true'
+        env:
+          # The token decides who the run belongs to, and so who gets emailed.
+          GH_TOKEN: ${{ steps.decide.outputs.email_failures == 'true' && secrets.GH_PAT || github.token }}
         run: |
           before=$(gh api "repos/${{ github.repository }}/actions/workflows/build_loop.yml/runs?per_page=1" --jq '.workflow_runs[0].id // 0')
 
